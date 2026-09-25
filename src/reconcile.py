@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -26,8 +26,6 @@ from databricks.sdk.service.apps import ComputeState
 
 # States that mean "compute is up or on its way up" -> treat app as ON.
 _RUNNING_STATES = {ComputeState.ACTIVE, ComputeState.STARTING, ComputeState.UPDATING}
-# States that mean "compute is down or on its way down" -> treat app as OFF.
-_STOPPED_STATES = {ComputeState.STOPPED, ComputeState.STOPPING, ComputeState.ERROR}
 
 _DAY_ALIASES = {
     "mon": 0, "monday": 0,
@@ -51,8 +49,6 @@ class AppSchedule:
     tz: ZoneInfo
     days: list[int]
     enabled: bool = True
-    # Populated during reconcile for the summary line.
-    notes: list[str] = field(default_factory=list)
 
     def should_be_on(self, now: datetime) -> bool:
         """Return True if this app should be running at `now` (tz-aware)."""
@@ -119,11 +115,13 @@ def _resolve_tz(name: str, app_name: str) -> ZoneInfo:
         ) from exc
 
 
-def load_config(path: str) -> list[AppSchedule]:
-    """Parse config/apps.yml into a list of AppSchedule objects."""
+def _load_yaml(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh) or {}
+        return yaml.safe_load(fh) or {}
 
+
+def _schedules_from(raw: dict) -> list[AppSchedule]:
+    """Build the explicitly-listed app schedules from parsed config."""
     settings = raw.get("settings") or {}
     default_tz_name = settings.get("default_timezone", "UTC")
 
@@ -153,6 +151,62 @@ def load_config(path: str) -> list[AppSchedule]:
     return schedules
 
 
+def load_config(path: str) -> list[AppSchedule]:
+    """Parse config/apps.yml into a list of AppSchedule objects."""
+    return _schedules_from(_load_yaml(path))
+
+
+@dataclass
+class Policy:
+    """Workspace-wide settings that drive bulk (manage-all) behavior."""
+
+    manage_all: bool
+    default: AppSchedule | None  # template window; its name is filled per app
+    protect: set[str]
+
+
+def _policy_from(raw: dict) -> Policy:
+    """Parse the `settings:` block for bulk-management options."""
+    s = raw.get("settings") or {}
+    default_tz_name = s.get("default_timezone", "UTC")
+    protect = {str(n).strip() for n in (s.get("protect") or [])}
+    ds = s.get("default_schedule")
+    default = None
+    if ds:
+        for req in ("start", "stop"):
+            if req not in ds:
+                raise ValueError(f"settings.default_schedule: missing '{req}'.")
+        default = AppSchedule(
+            name="",
+            on_time=_parse_time(ds["start"], "default_schedule"),
+            off_time=_parse_time(ds["stop"], "default_schedule"),
+            tz=_resolve_tz(ds.get("timezone", default_tz_name), "default_schedule"),
+            days=_parse_days(ds.get("days"), "default_schedule"),
+        )
+    return Policy(bool(s.get("manage_all_apps", False)), default, protect)
+
+
+def plan_managed(
+    live_names: list[str], explicit: list[AppSchedule], policy: Policy
+) -> list[AppSchedule]:
+    """Expand the live app inventory into per-app schedules (bulk mode).
+
+    Listed apps win as overrides; protected apps are dropped; every other live
+    app gets the default window. Pure -> unit-testable without a workspace.
+    """
+    by_name = {s.name: s for s in explicit}
+    out: list[AppSchedule] = []
+    for name in live_names:
+        if name in policy.protect:
+            continue
+        if name in by_name:
+            out.append(by_name[name])
+        elif policy.default is not None:
+            d = policy.default
+            out.append(AppSchedule(name, d.on_time, d.off_time, d.tz, list(d.days)))
+    return out
+
+
 def _current_state(w: WorkspaceClient, app_name: str) -> ComputeState | None:
     """Return the app's current compute state, or None if it doesn't exist."""
     from databricks.sdk.errors import NotFound
@@ -168,9 +222,19 @@ def _current_state(w: WorkspaceClient, app_name: str) -> ComputeState | None:
 
 def reconcile(config_path: str, dry_run: bool, profile: str | None = None) -> int:
     """Bring every managed app in line with its schedule. Returns exit code."""
-    schedules = load_config(config_path)
+    raw = _load_yaml(config_path)
+    schedules = _schedules_from(raw)
+    policy = _policy_from(raw)
     # In the job, auth comes from the job's identity; locally, from the profile.
     w = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
+
+    if policy.manage_all:
+        # Bulk mode: pull the live inventory and apply the default window to
+        # every app (listed apps override, protected apps are left alone).
+        live = [a.name for a in w.apps.list()]
+        schedules = plan_managed(live, schedules, policy)
+        print(f"manage_all_apps: {len(live)} live app(s); managing "
+              f"{len(schedules)} after {len(policy.protect)} protected + overrides")
 
     now = datetime.now(tz=ZoneInfo("UTC"))
     print(f"App Automator reconcile @ {now.isoformat()}  (dry_run={dry_run})")

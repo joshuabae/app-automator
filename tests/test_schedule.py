@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from reconcile import AppSchedule, load_config  # noqa: E402
+from reconcile import AppSchedule, Policy, load_config, plan_managed  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 
@@ -64,13 +64,39 @@ def run():
     check(pt.should_be_on(at(2026, 7, 30, 9, 0, tz=ZoneInfo("America/Los_Angeles"))),
           "PT 09:00 -> on")
 
-    # Config parsing round-trip.
+    # Config parsing round-trip. An empty apps: list is valid (bulk mode
+    # manages the live inventory instead), so we only check that whatever
+    # is listed parses into a real window.
     cfg = load_config(os.path.join(os.path.dirname(__file__), "..", "config", "apps.yml"))
-    check(len(cfg) == 3, "example config parses 3 apps")
-    check(any(not c.enabled for c in cfg), "one example app is disabled")
+    check(all(c.on_time != c.off_time for c in cfg), "every listed app has a real window")
 
     print("\nAll schedule tests passed.")
 
 
+def run_plan():
+    # Bulk mode: default window applied to unlisted apps, overrides win,
+    # protected apps dropped.
+    default = _sched("08:00", "17:15", [0, 1, 2, 3, 4], tz=ZoneInfo("America/Chicago"))
+    default.name = ""
+    override = _sched("22:00", "06:00", [0, 1, 2, 3, 4])
+    override.name = "batch"
+    pol = Policy(manage_all=True, default=default, protect={"keepme"})
+
+    live = ["app-a", "app-b", "keepme", "batch"]
+    plan = {s.name: s for s in plan_managed(live, [override], pol)}
+    check("keepme" not in plan, "protected app dropped")
+    check(set(plan) == {"app-a", "app-b", "batch"}, "all non-protected apps managed")
+    check(plan["app-a"].off_time == time(17, 15), "unlisted app gets default window")
+    check(plan["batch"].off_time == time(6, 0), "listed app keeps its override")
+
+    # No default template -> only explicitly listed apps are managed.
+    pol2 = Policy(manage_all=True, default=None, protect=set())
+    plan2 = plan_managed(["app-a", "batch"], [override], pol2)
+    check([s.name for s in plan2] == ["batch"], "no default -> only overrides managed")
+
+    print("plan_managed tests passed.")
+
+
 if __name__ == "__main__":
+    run_plan()
     run()

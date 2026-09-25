@@ -29,26 +29,51 @@
 
 settings:
   # Timezone used for any app that doesn't specify its own.
-  default_timezone: "America/New_York"
+  default_timezone: "America/Los_Angeles"
 
-apps:
-  # ---- Examples — replace these with your own apps. ----
+  # ---- Bulk mode: manage EVERY app in the workspace -------------------------
+  # When true, each run pulls the live app inventory (apps.list) and applies
+  # `default_schedule` to every app you didn't list under `apps:` below.
+  #
+  # Precedence per app, highest first:
+  #   1. `protect`          -> never started or stopped
+  #   2. `apps:` override   -> that app runs on its OWN custom time (see below)
+  #   3. `default_schedule` -> everything else follows the bulk window
+  #
+  # So one config can bulk-cycle the whole workspace, keep a few special apps
+  # on a custom schedule, and leave a few untouched -- all at once.
+  manage_all_apps: false
 
-  # Business-hours app: start 8am, stop 7pm, weekdays only, Eastern time.
-  - name: my-dashboard-app
-    start: "08:00"
-    stop: "19:00"
+  # Window applied to every unlisted app when manage_all_apps is true.
+  # Zillow default business hours: 6:00 AM - 6:00 PM Pacific, weekdays.
+  # Apps run in this window and shut down outside it (nights + weekends).
+  default_schedule:
+    start: "06:00"
+    stop: "18:00"
     days: [mon, tue, wed, thu, fri]
 
-  # A second app in a different timezone, running 7 days a week.
-  - name: my-west-coast-app
-    start: "09:30"
-    stop: "18:00"
-    timezone: "America/Los_Angeles"
-    days: [mon, tue, wed, thu, fri, sat, sun]
+  # Apps that must never be started or stopped, even in bulk mode.
+  protect: []   # e.g. [prod-dashboard, oncall-runbook]
 
-  # Overnight batch UI: start at 10pm, stop at 6am the next morning.
+apps:
+  # In bulk mode these are OVERRIDES: a "special" app listed here runs on its
+  # own custom time instead of default_schedule. (With bulk mode off, only the
+  # apps listed here are managed at all.) Replace with your own.
+
+  # Business-hours app: start 8am, stop 5:15pm, weekdays.
+  - name: genie-workbench-v2
+    start: "08:00"
+    stop: "17:15"
+    days: [mon, tue, wed, thu, fri]
+
+  # Special app on a CUSTOM window: overnight batch UI, 10pm -> 6am next day.
   - name: my-overnight-app
     start: "22:00"
     stop: "06:00"
-    enabled: false   # flip to true to activate
+
+  # Special app that only runs on weekends, in a different timezone.
+  - name: my-weekend-app
+    start: "06:00"
+    stop: "20:00"
+    timezone: "America/Los_Angeles"
+    days: [sat, sun]

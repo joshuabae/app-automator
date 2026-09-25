@@ -27,7 +27,12 @@ targets:
   # Default target. The workspace host comes from the CLI profile you pass
   # with -p, so anyone can deploy this to their own workspace unchanged.
   dev:
-    mode: development
+    # No `mode: development` on purpose: dev mode prepends a "[dev <user>]"
+    # prefix to the job name. Leaving it off keeps the deployed job name
+    # identical to the one declared in resources/, so naming stays
+    # consistent whoever deploys it. (The schedule's pause state is set
+    # explicitly in resources/reconcile_job.yml, so dev mode isn't needed
+    # for that.)
     default: true
 
   # An optional production target (same behavior, no "dev" name prefixing).

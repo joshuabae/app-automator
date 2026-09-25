@@ -6,10 +6,11 @@
 resources:
   jobs:
     app_automator:
-      name: "[App Automator] Reconcile app on/off schedules"
+      name: "[Zillow] App Scheduler — business-hours app on/off (6am–6pm PT)"
       description: >-
-        Reads config/apps.yml and starts or stops Databricks Apps so their
-        running state matches the on/off windows you defined. Idempotent.
+        Zillow App Scheduler. Reads config/apps.yml and starts or stops
+        Databricks Apps so their running state matches the on/off windows you
+        defined (default: 6am–6pm Pacific, weekdays). Idempotent.
 
       # Wake up on a cron; the script decides what (if anything) to change.
       schedule:

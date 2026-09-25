@@ -1,11 +1,11 @@
-# App Automator 🕒
+# Zillow App Scheduler 🏠🕒
 
 **Automatically start and stop your Databricks Apps on a schedule.**
 
-Databricks Apps bill for compute while they're running. If you have apps that
-only need to be up during business hours, App Automator turns them **on in the
-morning and off at night** — automatically — so you don't pay for idle compute
-overnight and on weekends.
+Databricks Apps bill for compute while they're running. Zillow App Scheduler
+keeps apps up during **business hours (6:00 AM – 6:00 PM Pacific by default)**
+and shuts them down outside that window — automatically — so you don't pay for
+idle compute overnight and on weekends.
 
 It's a single, tiny [Declarative Automation Bundle (DAB)](https://docs.databricks.com/dev-tools/bundles/index.html)
 that deploys **one serverless job**. You list your apps and their hours in a
@@ -121,6 +121,48 @@ After editing the config, **redeploy** to push the change:
 ```bash
 databricks bundle deploy -t dev -p my-workspace
 ```
+
+---
+
+## Manage every app at once (bulk mode) 🧹
+
+Listing apps one by one is fine for a handful. To put **every app in the
+workspace** on the same schedule — and just carve out a few exceptions — turn on
+**bulk mode**:
+
+```yaml
+settings:
+  default_timezone: "America/New_York"
+
+  manage_all_apps: true          # manage every app in the workspace
+  default_schedule:              # the window applied to each one
+    start: "08:00"
+    stop:  "17:30"
+    days:  [mon, tue, wed, thu, fri]
+
+  protect: [prod-dashboard]      # never started or stopped, even in bulk mode
+
+apps:
+  # Optional per-app overrides — same fields as usual. An app listed here
+  # keeps its own window instead of default_schedule.
+  - name: batch-ui
+    start: "22:00"
+    stop:  "06:00"
+```
+
+Each run pulls the live app inventory (`apps.list`) and reconciles every app.
+Precedence per app, highest first:
+
+1. **`protect`** — never started or stopped.
+2. **`apps:` override** — a "special" app you list runs on its **own** custom
+   time instead of `default_schedule`.
+3. **`default_schedule`** — everything else follows the bulk window.
+
+So one config can bulk-cycle the whole workspace, keep a few special apps on a
+custom schedule, and leave a few untouched — all at once.
+
+`manage_all_apps` defaults to **`false`** (opt-in). With it off, App Automator
+only ever touches the apps you list — exactly as before.
 
 ---
 
