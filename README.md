@@ -270,6 +270,10 @@ app's compute. Your app code and deployment are untouched.
 warning and skipped; the run still succeeds and other apps still reconcile.
 (So the job won't turn red just because of a typo in one app name.)
 
+**What about App Space apps?** Skipped. Apps in an App Space (built with Genie
+App Builder) scale to zero and wake on request by themselves, so the automator
+never starts or stops them.
+
 **Who does the job run as?** By default, the identity that deployed the bundle.
 That identity needs `CAN_MANAGE` on each app it controls.
 
