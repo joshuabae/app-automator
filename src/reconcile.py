@@ -22,10 +22,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.service.apps import ComputeState
 
 # States that mean "compute is up or on its way up" -> treat app as ON.
-_RUNNING_STATES = {ComputeState.ACTIVE, ComputeState.STARTING, ComputeState.UPDATING}
+_RUNNING_STATES = {"ACTIVE", "STARTING", "UPDATING"}
 
 _DAY_ALIASES = {
     "mon": 0, "monday": 0,
@@ -207,17 +206,16 @@ def plan_managed(
     return out
 
 
-def _current_state(w: WorkspaceClient, app_name: str) -> ComputeState | None:
-    """Return the app's current compute state, or None if it doesn't exist."""
+def _current_state(w: WorkspaceClient, app_name: str) -> tuple[str | None, bool]:
+    """Return (compute state, is App Space app). State is None if the app doesn't exist."""
     from databricks.sdk.errors import NotFound
 
     try:
-        app = w.apps.get(name=app_name)
+        # Raw GET: older SDKs drop the `space` field from the App dataclass.
+        app = w.api_client.do("GET", f"/api/2.0/apps/{app_name}")
     except NotFound:
-        return None
-    if app.compute_status is None:
-        return None
-    return app.compute_status.state
+        return None, False
+    return (app.get("compute_status") or {}).get("state"), bool(app.get("space"))
 
 
 def reconcile(config_path: str, dry_run: bool, profile: str | None = None) -> int:
@@ -249,7 +247,12 @@ def reconcile(config_path: str, dry_run: bool, profile: str | None = None) -> in
             continue
 
         want_on = sched.should_be_on(now)
-        state = _current_state(w, sched.name)
+        state, in_space = _current_state(w, sched.name)
+        if in_space:
+            # App Space apps scale to zero and wake on request by themselves.
+            # API start/stop on them left the app broken in testing.
+            print(f"  - {sched.name}: skipped (App Space: scales to zero on its own)")
+            continue
         if state is None:
             # Missing app = likely a typo or an app not created yet. Warn and
             # keep going — don't fail the whole scheduled job over one entry.
@@ -263,12 +266,12 @@ def reconcile(config_path: str, dry_run: bool, profile: str | None = None) -> in
         local = now.astimezone(sched.tz).strftime("%a %H:%M %Z")
 
         if want_on == is_on:
-            print(f"  = {sched.name}: already {want_word} (state={state.value}, {local})")
+            print(f"  = {sched.name}: already {want_word} (state={state}, {local})")
             continue
 
         # A change is needed.
         action = "START" if want_on else "STOP"
-        print(f"  > {sched.name}: {action} (state={state.value} -> want {want_word}, {local})")
+        print(f"  > {sched.name}: {action} (state={state} -> want {want_word}, {local})")
         changed += 1
         if dry_run:
             continue

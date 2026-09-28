@@ -5,12 +5,13 @@ Run:  python -m pytest tests/ -q      (or)   python tests/test_schedule.py
 
 import os
 import sys
+from types import SimpleNamespace
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from reconcile import AppSchedule, Policy, load_config, plan_managed  # noqa: E402
+from reconcile import AppSchedule, Policy, _current_state, load_config, plan_managed  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 
@@ -97,6 +98,21 @@ def run_plan():
     print("plan_managed tests passed.")
 
 
+def _fake_w(app):
+    """Stands in for WorkspaceClient: api_client.do returns a canned app."""
+    return SimpleNamespace(api_client=SimpleNamespace(do=lambda method, path: app))
+
+
+def run_state():
+    # App Space apps are flagged so reconcile skips them.
+    got = _current_state(_fake_w({"compute_status": {"state": "STOPPED"}, "space": "s"}), "a")
+    check(got == ("STOPPED", True), "App Space app flagged")
+    got = _current_state(_fake_w({"compute_status": {"state": "ACTIVE"}}), "a")
+    check(got == ("ACTIVE", False), "classic app not flagged")
+    print("_current_state tests passed.")
+
+
 if __name__ == "__main__":
+    run_state()
     run_plan()
     run()
