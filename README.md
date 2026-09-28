@@ -47,7 +47,8 @@ simple YAML file, deploy once, and forget about it.
 2. **Serverless compute enabled** in your workspace (it is by default in most
    workspaces).
 3. Permission to **start/stop the apps** you want to manage (you need `CAN_MANAGE`
-   on them). By default the job runs as *you* (the deployer).
+   on them). By default the job runs as *you* (the deployer). Handing it to a
+   workspace admin? See [RUNBOOK.md](RUNBOOK.md).
 
 ---
 

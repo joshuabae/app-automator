@@ -1,0 +1,87 @@
+# Admin Runbook: Zillow App Scheduler
+
+For the workspace admin who will own the scheduler job. Josh Bae deploys the
+bundle from his Git folder; you take over the job so it runs with admin rights.
+
+**Why an admin:** the job stops and starts apps as its **Run as** identity.
+That identity needs manage rights on every app, and only a workspace admin has
+that across the workspace.
+
+**What it does:** every 15 minutes it compares each app to the window in
+`config/apps.yml` (default: 6:00 AM to 6:00 PM Pacific, Monday to Friday).
+After hours it stops running apps. At 6:00 AM it restarts only the apps it
+stopped itself. Apps someone stopped on purpose stay off. App Space apps are
+never touched (they scale to zero on their own).
+
+---
+
+## 1. Check access (5 min, once)
+
+Run on the SQL warehouse the job uses ("Serverless Starter Warehouse" by
+default):
+
+```sql
+SELECT 1 FROM system.access.audit LIMIT 1;
+```
+
+If it fails, a metastore admin grants you `USE CATALOG` on `system`,
+`USE SCHEMA` on `system.access`, and `SELECT` on `system.access.audit`.
+Without it, apps still stop at 6:00 PM but nothing restarts in the morning.
+
+## 2. Take over the job (2 min)
+
+Josh deploys first with `dry_run: "true"` in `databricks.yml` (logs only, no
+app changes). Then open the job **[Zillow] App Scheduler** in Jobs:
+
+1. **Permissions:** set the owner to yourself. Give Josh **Can Manage** so he
+   can redeploy and read logs.
+2. **Job details > Run as:** set it to yourself and save. The owner change
+   does not change Run as.
+
+## 3. Review the dry run (after 6:00 PM PT)
+
+Open the 6:00 PM run's output. Each line is one app:
+
+| Line | Meaning |
+|---|---|
+| `> app: STOP` | Would be stopped |
+| `= app: already ON` / `already OFF` | No change |
+| `= app: left OFF (stopped outside the scheduler)` | Someone else stopped it; stays off |
+| `- app: skipped (App Space ...)` | Never touched |
+
+Send Josh any app that must stay up after hours. He adds it to `protect:` in
+`config/apps.yml` (or gives it its own window under `apps:`) and redeploys.
+
+## 4. Go live
+
+Josh sets `dry_run: "false"` and redeploys. Then:
+
+1. **Check Run as** still shows you. If it switched back to Josh, set it again
+   and tell him (after each redeploy until it is confirmed stable).
+2. **After the 6:00 PM run:** the `STOP` apps are stopped.
+3. **After the 6:00 AM run:** those same apps are back on.
+
+To see what the scheduler did (audit rows land about 10 minutes after each
+call):
+
+```sql
+SELECT event_time, action_name, request_params.name AS app
+FROM system.access.audit
+WHERE service_name = 'apps'
+  AND action_name IN ('startApp', 'stopApp')
+  AND user_agent LIKE 'app-automator/%'
+  AND event_date >= current_date() - INTERVAL 2 DAYS
+ORDER BY event_time DESC;
+```
+
+---
+
+## Day to day
+
+- **Exempt an app:** add it to `protect:`, then redeploy. The job reads the
+  deployed copy of `apps.yml`, so edits apply only after a redeploy.
+- **Emergency stop:** pause the schedule on the job page. No redeploy needed.
+- **Someone starts an app after hours:** it is stopped again within 15
+  minutes unless it is in `protect`.
+- **A run fails:** the job emails on failure. `ERROR` lines name the app and
+  the API error; other apps still get processed.
