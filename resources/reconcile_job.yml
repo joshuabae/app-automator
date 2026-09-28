@@ -34,6 +34,8 @@ resources:
               - "../config/apps.yml"
               - "--dry-run"
               - ${var.dry_run}
+              - "--warehouse"
+              - ${var.warehouse_id}
           # Pull the SDK into the serverless environment.
           environment_key: default
 

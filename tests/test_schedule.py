@@ -11,7 +11,10 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from reconcile import AppSchedule, Policy, _current_state, load_config, plan_managed  # noqa: E402
+from databricks.sdk.service.sql import StatementState  # noqa: E402
+from reconcile import (  # noqa: E402
+    AppSchedule, Policy, _current_state, _stopped_by_us, decide, load_config, plan_managed,
+)
 
 ET = ZoneInfo("America/New_York")
 
@@ -112,7 +115,38 @@ def run_state():
     print("_current_state tests passed.")
 
 
+def run_decide():
+    # (want_on, is_on, explicit, we_stopped) -> action
+    check(decide(True, False, False, True) == "START", "bulk app we stopped -> restart")
+    check(decide(True, False, False, False) == "HOLD", "bulk app stopped by someone else -> leave off")
+    check(decide(True, False, True, False) == "START", "listed app always follows its window")
+    check(decide(False, True, False, False) == "STOP", "running outside window -> stop")
+    check(decide(True, True, False, False) is None, "already right -> nothing")
+
+    ours, cli = "app-automator/1.0 databricks-sdk-py/0.81.0", "cli/1.14.1 databricks-sdk-go"
+
+    def fake(rows=None, state=StatementState.SUCCEEDED, boom=False):
+        def run(sql, warehouse_id, wait_timeout):
+            if boom:
+                raise RuntimeError("no SELECT on system.access.audit")
+            return SimpleNamespace(status=SimpleNamespace(state=state),
+                                   result=SimpleNamespace(data_array=rows))
+        return SimpleNamespace(get_workspace_id=lambda: 123,
+                               statement_execution=SimpleNamespace(execute_statement=run))
+
+    rows = [["a", "stopApp", ours],     # we stopped it last -> restart
+            ["b", "stopApp", cli],      # a person stopped it -> leave off
+            ["c", "startApp", ours]]    # last event was a start -> nothing to restart
+    check(_stopped_by_us(fake(rows), "wh") == {"a"}, "only apps whose last event is our stop")
+    check(_stopped_by_us(fake(boom=True), "wh") == set(), "lookup error -> restart nothing")
+    check(_stopped_by_us(fake(state=StatementState.FAILED), "wh") == set(), "failed query -> restart nothing")
+    check(_stopped_by_us(fake(None), "wh") == set(), "no rows -> restart nothing")
+    check(_stopped_by_us(fake(rows), None) == set(), "no warehouse -> restart nothing")
+    print("decide/audit tests passed.")
+
+
 if __name__ == "__main__":
+    run_decide()
     run_state()
     run_plan()
     run()

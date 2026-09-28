@@ -161,6 +161,15 @@ Precedence per app, highest first:
 So one config can bulk-cycle the whole workspace, keep a few special apps on a
 custom schedule, and leave a few untouched — all at once.
 
+**Bulk mode only restarts what it stopped.** In the morning it starts an app
+only if the app's most recent start/stop in the audit log (`system.access.audit`)
+was a stop by this job. Apps that someone stopped on purpose stay stopped. (Apps
+you list under `apps:` always follow their window.) The job tags its API calls
+with the user agent `app-automator/...` so its stops are easy to tell apart, and
+the lookup runs through the `warehouse_id` bundle variable. The job's identity
+needs `CAN_USE` on that warehouse and `SELECT` on the audit table (or a filtered
+view of it). If the lookup fails, nothing is restarted and stops still run.
+
 `manage_all_apps` defaults to **`false`** (opt-in). With it off, App Automator
 only ever touches the apps you list — exactly as before.
 
@@ -177,8 +186,9 @@ The job runs [`src/reconcile.py`](src/reconcile.py), which is **idempotent**:
 4. If they differ, it calls `apps.start()` or `apps.stop()`. If they already
    match, it does nothing.
 
-Because it just re-checks state each run, a missed run or a manual start/stop
-is self-correcting — the next reconcile brings everything back to your schedule.
+Because it just re-checks state each run, a missed run is self-correcting: the
+next reconcile brings everything back to your schedule. One exception: in bulk
+mode, an app that someone stopped is left stopped (see above).
 
 ---
 

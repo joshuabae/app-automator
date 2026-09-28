@@ -22,6 +22,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import NotFound
+from databricks.sdk.service.sql import StatementState
+
+# Every API call is tagged with this in the user agent, so the audit log can
+# tell the scheduler's stops apart from a person's.
+PRODUCT = "app-automator"
 
 # States that mean "compute is up or on its way up" -> treat app as ON.
 _RUNNING_STATES = {"ACTIVE", "STARTING", "UPDATING"}
@@ -48,6 +54,8 @@ class AppSchedule:
     tz: ZoneInfo
     days: list[int]
     enabled: bool = True
+    # Listed in `apps:` (explicit opt-in) vs. picked up by bulk mode.
+    explicit: bool = True
 
     def should_be_on(self, now: datetime) -> bool:
         """Return True if this app should be running at `now` (tz-aware)."""
@@ -202,14 +210,58 @@ def plan_managed(
             out.append(by_name[name])
         elif policy.default is not None:
             d = policy.default
-            out.append(AppSchedule(name, d.on_time, d.off_time, d.tz, list(d.days)))
+            out.append(AppSchedule(name, d.on_time, d.off_time, d.tz, list(d.days), explicit=False))
     return out
+
+
+def decide(want_on: bool, is_on: bool, explicit: bool, we_stopped: bool) -> str | None:
+    """Return "START", "STOP", "HOLD" (stopped by someone else; leave it), or None.
+
+    Explicitly listed apps always follow their window. Bulk-managed apps are
+    only restarted if this job stopped them, so apps people stopped on purpose
+    stay stopped.
+    """
+    if want_on == is_on:
+        return None
+    if not want_on:
+        return "STOP"
+    return "START" if explicit or we_stopped else "HOLD"
+
+
+def _stopped_by_us(w: WorkspaceClient, warehouse_id: str | None) -> set[str]:
+    """Apps whose most recent start/stop in the audit log is a stop by this job.
+
+    Anything we can't prove we stopped comes back absent, so a failed lookup
+    means "restart nothing" rather than "restart everything".
+    """
+    if not warehouse_id:
+        return set()
+    sql = f"""
+        SELECT request_params.name,
+               max_by(action_name, event_time),
+               max_by(user_agent, event_time)
+        FROM system.access.audit
+        WHERE service_name = 'apps' AND action_name IN ('startApp', 'stopApp')
+          AND response.status_code = 200
+          AND workspace_id = {int(w.get_workspace_id())}
+          AND event_date >= current_date() - INTERVAL 14 DAYS
+        GROUP BY 1"""
+    try:
+        resp = w.statement_execution.execute_statement(sql, warehouse_id, wait_timeout="50s")
+    except Exception as exc:  # noqa: BLE001 - fail safe, keep stopping apps
+        print(f"  ! audit lookup failed ({exc}); no bulk restarts this run")
+        return set()
+    if resp.status.state != StatementState.SUCCEEDED:
+        print(f"  ! audit lookup {resp.status.state.value}; no bulk restarts this run")
+        return set()
+    return {
+        app for app, action, agent in (resp.result.data_array or [])
+        if action == "stopApp" and (agent or "").startswith(PRODUCT + "/")
+    }
 
 
 def _current_state(w: WorkspaceClient, app_name: str) -> tuple[str | None, bool]:
     """Return (compute state, is App Space app). State is None if the app doesn't exist."""
-    from databricks.sdk.errors import NotFound
-
     try:
         # Raw GET: older SDKs drop the `space` field from the App dataclass.
         app = w.api_client.do("GET", f"/api/2.0/apps/{app_name}")
@@ -218,13 +270,15 @@ def _current_state(w: WorkspaceClient, app_name: str) -> tuple[str | None, bool]
     return (app.get("compute_status") or {}).get("state"), bool(app.get("space"))
 
 
-def reconcile(config_path: str, dry_run: bool, profile: str | None = None) -> int:
+def reconcile(
+    config_path: str, dry_run: bool, profile: str | None = None, warehouse_id: str | None = None
+) -> int:
     """Bring every managed app in line with its schedule. Returns exit code."""
     raw = _load_yaml(config_path)
     schedules = _schedules_from(raw)
     policy = _policy_from(raw)
     # In the job, auth comes from the job's identity; locally, from the profile.
-    w = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
+    w = WorkspaceClient(profile=profile, product=PRODUCT, product_version="1.0")
 
     if policy.manage_all:
         # Bulk mode: pull the live inventory and apply the default window to
@@ -233,6 +287,8 @@ def reconcile(config_path: str, dry_run: bool, profile: str | None = None) -> in
         schedules = plan_managed(live, schedules, policy)
         print(f"manage_all_apps: {len(live)} live app(s); managing "
               f"{len(schedules)} after {len(policy.protect)} protected + overrides")
+
+    stopped: set[str] | None = None  # audit lookup, only run if a bulk app needs it
 
     now = datetime.now(tz=ZoneInfo("UTC"))
     print(f"App Automator reconcile @ {now.isoformat()}  (dry_run={dry_run})")
@@ -265,18 +321,22 @@ def reconcile(config_path: str, dry_run: bool, profile: str | None = None) -> in
         want_word = "ON" if want_on else "OFF"
         local = now.astimezone(sched.tz).strftime("%a %H:%M %Z")
 
-        if want_on == is_on:
+        if want_on and not is_on and not sched.explicit and stopped is None:
+            stopped = _stopped_by_us(w, warehouse_id)
+        action = decide(want_on, is_on, sched.explicit, sched.name in (stopped or ()))
+        if action is None:
             print(f"  = {sched.name}: already {want_word} (state={state}, {local})")
             continue
+        if action == "HOLD":
+            print(f"  = {sched.name}: left OFF (stopped outside the scheduler, {local})")
+            continue
 
-        # A change is needed.
-        action = "START" if want_on else "STOP"
         print(f"  > {sched.name}: {action} (state={state} -> want {want_word}, {local})")
         changed += 1
         if dry_run:
             continue
         try:
-            if want_on:
+            if action == "START":
                 w.apps.start(name=sched.name)
             else:
                 w.apps.stop(name=sched.name)
@@ -305,8 +365,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "-p", "--profile", default=None, help="CLI profile (local runs only)"
     )
+    parser.add_argument(
+        "--warehouse", default=None,
+        help="SQL warehouse ID for the audit-log lookup (bulk-mode restarts)",
+    )
     args = parser.parse_args(argv)
-    return reconcile(args.config, _str2bool(args.dry_run), args.profile)
+    return reconcile(args.config, _str2bool(args.dry_run), args.profile, args.warehouse)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,13 @@ variables:
   dry_run:
     description: When "true", the job logs actions without performing them.
     default: "false"
+  # Bulk mode reads system.access.audit through this warehouse to restart only
+  # the apps it stopped. The job's identity needs CAN_USE on it and SELECT on
+  # the audit table (or a view of it).
+  warehouse_id:
+    description: SQL warehouse ID for the audit-log lookup.
+    lookup:
+      warehouse: "Serverless Starter Warehouse"
 
 targets:
   # Default target. The workspace host comes from the CLI profile you pass
