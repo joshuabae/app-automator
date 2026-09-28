@@ -24,7 +24,9 @@
 #  Overnight windows work: if `stop` is earlier than `start` (e.g. start 22:00,
 #  stop 06:00) the app is treated as running through midnight.
 #
-#  Anything not listed here is never touched — apps you don't manage are safe.
+#  With manage_all_apps: false, anything not listed here is never touched.
+#  With it true (as shipped), every app follows default_schedule unless it
+#  is listed below or in `protect`.
 # -----------------------------------------------------------------------------
 
 settings:
@@ -42,7 +44,7 @@ settings:
   #
   # So one config can bulk-cycle the whole workspace, keep a few special apps
   # on a custom schedule, and leave a few untouched -- all at once.
-  manage_all_apps: false
+  manage_all_apps: true
 
   # Window applied to every unlisted app when manage_all_apps is true.
   # Zillow default business hours: 6:00 AM - 6:00 PM Pacific, weekdays.
@@ -56,24 +58,10 @@ settings:
   protect: []   # e.g. [prod-dashboard, oncall-runbook]
 
 apps:
-  # In bulk mode these are OVERRIDES: a "special" app listed here runs on its
-  # own custom time instead of default_schedule. (With bulk mode off, only the
-  # apps listed here are managed at all.) Replace with your own.
-
-  # Business-hours app: start 8am, stop 5:15pm, weekdays.
-  - name: genie-workbench-v2
-    start: "08:00"
-    stop: "17:15"
-    days: [mon, tue, wed, thu, fri]
-
-  # Special app on a CUSTOM window: overnight batch UI, 10pm -> 6am next day.
-  - name: my-overnight-app
-    start: "22:00"
-    stop: "06:00"
-
-  # Special app that only runs on weekends, in a different timezone.
-  - name: my-weekend-app
-    start: "06:00"
-    stop: "20:00"
-    timezone: "America/Los_Angeles"
-    days: [sat, sun]
+  # OVERRIDES: an app listed here runs on its own window instead of
+  # default_schedule. Example:
+  #   - name: my-overnight-app
+  #     start: "22:00"
+  #     stop: "06:00"
+  #     days: [mon, tue, wed, thu, fri]
+  []

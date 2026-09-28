@@ -170,8 +170,10 @@ the lookup runs through the `warehouse_id` bundle variable. The job's identity
 needs `CAN_USE` on that warehouse and `SELECT` on the audit table (or a filtered
 view of it). If the lookup fails, nothing is restarted and stops still run.
 
-`manage_all_apps` defaults to **`false`** (opt-in). With it off, App Automator
-only ever touches the apps you list — exactly as before.
+The shipped `config/apps.yml` turns bulk mode **on** (shut down after hours
+unless exempt). If the key is missing it defaults to `false`, and App
+Automator only touches the apps you list. Deploy with `--var dry_run=true`
+first to see which apps the first run would stop.
 
 ---
 
