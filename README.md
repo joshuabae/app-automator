@@ -141,7 +141,7 @@ settings:
     stop:  "17:30"
     days:  [mon, tue, wed, thu, fri]
 
-  protect: [prod-dashboard]      # never started or stopped, even in bulk mode
+  protect: [prod-dashboard]      # never started or stopped, in any mode
 
 apps:
   # Optional per-app overrides — same fields as usual. An app listed here
@@ -162,14 +162,17 @@ Precedence per app, highest first:
 So one config can bulk-cycle the whole workspace, keep a few special apps on a
 custom schedule, and leave a few untouched — all at once.
 
-**Bulk mode only restarts what it stopped.** In the morning it starts an app
-only if the app's most recent start/stop in the audit log (`system.access.audit`)
-was a stop by this job. Apps that someone stopped on purpose stay stopped. (Apps
-you list under `apps:` always follow their window.) The job tags its API calls
+**It only restarts what it stopped.** This applies to every app, listed or
+bulk. In the morning it starts an app only if the app's most recent start/stop
+in the audit log (`system.access.audit`) was a stop by this job. Apps that
+someone stopped on purpose stay stopped until a person starts them again; from
+then on they follow their window as usual. The same goes for an app you add to
+`apps:` while it's off: start it once by hand. The job tags its API calls
 with the user agent `app-automator/...` so its stops are easy to tell apart, and
 the lookup runs through the `warehouse_id` bundle variable. The job's identity
 needs `CAN_USE` on that warehouse and `SELECT` on the audit table (or a filtered
-view of it). If the lookup fails, nothing is restarted and stops still run.
+view of it). If the lookup fails, nothing is restarted, stops still run, and
+the run fails so the failure email fires.
 
 The shipped `config/apps.yml` turns bulk mode **on** (shut down after hours
 unless exempt). If the key is missing it defaults to `false`, and App
@@ -190,8 +193,8 @@ The job runs [`src/reconcile.py`](src/reconcile.py), which is **idempotent**:
    match, it does nothing.
 
 Because it just re-checks state each run, a missed run is self-correcting: the
-next reconcile brings everything back to your schedule. One exception: in bulk
-mode, an app that someone stopped is left stopped (see above).
+next reconcile brings everything back to your schedule. One exception: an app
+that someone stopped is left stopped (see above).
 
 ---
 

@@ -26,7 +26,8 @@ SELECT 1 FROM system.access.audit LIMIT 1;
 
 If it fails, a metastore admin grants you `USE CATALOG` on `system`,
 `USE SCHEMA` on `system.access`, and `SELECT` on `system.access.audit`.
-Without it, apps still stop at 6:00 PM but nothing restarts in the morning.
+Without it, apps still stop at 6:00 PM but nothing restarts in the morning,
+and each morning run fails (you get the failure email).
 
 ## 2. Take over the job (2 min)
 
@@ -85,3 +86,5 @@ ORDER BY event_time DESC;
   minutes unless it is in `protect`.
 - **A run fails:** the job emails on failure. `ERROR` lines name the app and
   the API error; other apps still get processed.
+  `! app: left OFF (audit lookup failed ...)` lines mean the audit query
+  failed, so nothing was restarted; check the warehouse and step 1's grants.
