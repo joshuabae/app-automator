@@ -115,8 +115,9 @@ app stays on through midnight:
     stop:  "06:00"   # 6 AM next day
 ```
 
-**Apps you don't list are never touched.** App Automator only ever starts or
-stops apps that appear in this file.
+**With bulk mode off, apps you don't list are never touched.** App Automator
+only starts or stops apps that appear in this file. (Bulk mode, which the
+shipped config turns on, manages every app; see below.)
 
 After editing the config, **redeploy** to push the change:
 ```bash
@@ -226,16 +227,21 @@ databricks bundle deploy -t dev -p my-workspace --var="dry_run=true"
 databricks bundle run app_automator -t dev -p my-workspace
 ```
 
-Check the run output in the Jobs UI (or the CLI output) — every app will be
-logged as `already ON/OFF` or `would START/STOP`. Set `dry_run=false` (the
+Check the run output in the Jobs UI (or the CLI output). Each app gets one
+line: `= app: already ON/OFF`, `> app: START/STOP` (what it would do), or
+`= app: left OFF (stopped outside the scheduler)`. Set `dry_run=false` (the
 default) and redeploy when you're happy.
 
 **Run the logic locally** (no deploy needed):
 
 ```bash
 pip install -r requirements-dev.txt
-python src/reconcile.py --config config/apps.yml --dry-run true -p my-workspace
+python src/reconcile.py --config config/apps.yml --dry-run true -p my-workspace \
+  --warehouse <sql-warehouse-id>
 ```
+
+Without `--warehouse` the audit lookup is skipped: apps due to start are left
+off and the run exits 1.
 
 **Unit tests** for the schedule math (no Databricks connection needed):
 

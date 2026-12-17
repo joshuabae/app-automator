@@ -234,17 +234,19 @@ def _stopped_by_us(w: WorkspaceClient, warehouse_id: str | None) -> set[str] | N
     if not warehouse_id:
         print("  ! no --warehouse given; audit lookup skipped, no restarts this run")
         return None
-    sql = f"""
-        SELECT request_params.name,
-               max_by(action_name, event_time),
-               max_by(user_agent, event_time)
-        FROM system.access.audit
-        WHERE service_name = 'apps' AND action_name IN ('startApp', 'stopApp')
-          AND response.status_code = 200
-          AND workspace_id = {int(w.get_workspace_id())}
-          AND event_date >= current_date() - INTERVAL 14 DAYS
-        GROUP BY 1"""
     try:
+        # 365 days = the audit table's retention, so a long-paused job still
+        # recognizes its own stops when it resumes.
+        sql = f"""
+            SELECT request_params.name,
+                   max_by(action_name, event_time),
+                   max_by(user_agent, event_time)
+            FROM system.access.audit
+            WHERE service_name = 'apps' AND action_name IN ('startApp', 'stopApp')
+              AND response.status_code = 200
+              AND workspace_id = {int(w.get_workspace_id())}
+              AND event_date >= current_date() - INTERVAL 365 DAYS
+            GROUP BY 1"""
         resp = w.statement_execution.execute_statement(sql, warehouse_id, wait_timeout="50s")
     except Exception as exc:  # noqa: BLE001 - fail safe, keep stopping apps
         print(f"  ! audit lookup failed ({exc}); no restarts this run")

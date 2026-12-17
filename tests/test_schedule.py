@@ -40,7 +40,6 @@ def at(y, mo, d, h, mi, tz=ET):
 def check(cond, msg):
     print(("PASS" if cond else "FAIL"), msg)
     assert cond, msg
-    assert cond, msg
 
 
 def run():
@@ -149,55 +148,70 @@ def run_decide():
 
 # ponytail: the app's window is 00:00-23:59 on real "now", so a run at exactly 23:59 UTC flakes.
 def run_reconcile():
-    """End to end with a fake workspace: a listed app that is off but due on."""
+    """End to end with a fake workspace.
+
+    App `a` is off but due on; app `b` is running outside its window (its
+    00:00-00:00 window is never on), so every run should stop `b`.
+    """
     import tempfile
 
     def write_cfg(settings=""):
         f = tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False)
         f.write(settings + 'apps:\n  - {name: a, start: "00:00", stop: "23:59", '
-                'days: [mon, tue, wed, thu, fri, sat, sun]}\n')
+                'days: [mon, tue, wed, thu, fri, sat, sun]}\n'
+                '  - {name: b, start: "00:00", stop: "00:00"}\n')
         f.close()
         return f.name
 
     cfg = write_cfg()
     protected_cfg = write_cfg("settings:\n  protect: [a]\n")  # bulk mode off
 
-    def fake_client(rows, boom=False):
-        started = []
+    def fake_client(rows, boom=None):
+        """boom: None, "query" (execute raises) or "wsid" (get_workspace_id raises)."""
+        started, stopped = [], []
+        states = {"a": "STOPPED", "b": "ACTIVE"}
 
         def execute(sql, warehouse_id, wait_timeout):
-            if boom:
+            if boom == "query":
                 raise RuntimeError("no SELECT on system.access.audit")
             return SimpleNamespace(status=SimpleNamespace(state=StatementState.SUCCEEDED),
                                    result=SimpleNamespace(data_array=rows))
 
+        def workspace_id():
+            if boom == "wsid":
+                raise RuntimeError("transient")
+            return 123
+
         w = SimpleNamespace(
-            api_client=SimpleNamespace(do=lambda m, p: {"compute_status": {"state": "STOPPED"}}),
-            get_workspace_id=lambda: 123,
+            api_client=SimpleNamespace(
+                do=lambda m, p: {"compute_status": {"state": states[p.rsplit("/", 1)[1]]}}),
+            get_workspace_id=workspace_id,
             statement_execution=SimpleNamespace(execute_statement=execute),
             apps=SimpleNamespace(start=lambda name: started.append(name),
-                                 stop=lambda name: None),
+                                 stop=lambda name: stopped.append(name)),
         )
-        return w, started
+        return w, started, stopped
 
     real = reconcile.WorkspaceClient
     try:
         ours = "app-automator/1.0 databricks-sdk-py/0.81.0"
         cases = [
-            ([["a", "stopApp", ours]], False, 0, ["a"], "listed app we stopped -> START"),
-            ([["a", "stopApp", "cli/1.14.1"]], False, 0, [], "listed app a person stopped -> left off"),
-            (None, True, 1, [], "audit lookup fails -> left off AND run fails"),
+            ([["a", "stopApp", ours]], None, 0, ["a"], "listed app we stopped -> START"),
+            ([["a", "stopApp", "cli/1.14.1"]], None, 0, [], "listed app a person stopped -> left off"),
+            (None, "query", 1, [], "audit query fails -> left off, run fails, b still stopped"),
+            (None, "wsid", 1, [], "workspace id fails -> left off, run fails, b still stopped"),
         ]
         for rows, boom, want_code, want_started, msg in cases:
-            w, started = fake_client(rows, boom)
+            w, started, stopped = fake_client(rows, boom)
             reconcile.WorkspaceClient = lambda **kw: w
             code = reconcile.reconcile(cfg, dry_run=False, warehouse_id="wh")
-            check(code == want_code and started == want_started, msg)
+            check(code == want_code and started == want_started and stopped == ["b"], msg)
 
-        w, started = fake_client([["a", "stopApp", ours]])
+        w, started, stopped = fake_client([["a", "stopApp", ours]])
         reconcile.WorkspaceClient = lambda **kw: w
         code = reconcile.reconcile(protected_cfg, dry_run=False, warehouse_id="wh")
-        check(code == 0 and started == [], "listed + protected, bulk off -> untouched")
+        check(code == 0 and started == [] and stopped == ["b"],
+              "listed + protected, bulk off -> untouched")
     finally:
         reconcile.WorkspaceClient = real
         os.unlink(cfg)
