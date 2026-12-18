@@ -48,11 +48,21 @@ simple YAML file, deploy once, and forget about it.
 3. **`CAN_MANAGE` on every app the job will start or stop.** The job runs as
    whoever deploys it. To cover every app in the workspace, have a workspace
    admin own it (see [RUNBOOK.md](RUNBOOK.md)).
-4. **A SQL warehouse** the job can use, plus `SELECT` on `system.access.audit`.
+4. **A SQL warehouse you can use, and read access to `system.access.audit`.**
    The job reads the audit log to tell its own stops apart from a person's.
-   By default it uses the warehouse named **Serverless Starter Warehouse**. If
-   your workspace doesn't have one, add `--var warehouse_id=<id>` to every
-   `bundle deploy` command below (find IDs with `databricks warehouses list -p my-workspace`).
+   Check both with one query in the SQL editor:
+   `SELECT 1 FROM system.access.audit LIMIT 1`. If it fails, ask a metastore
+   admin for `SELECT` on `system.access.audit`.
+
+   The job uses the **`shared-interactive`** warehouse, looked up by name, so
+   there's nothing to set if your workspace has it. To use a different one,
+   pick an ID from `databricks warehouses list -p my-workspace` and set it once
+   in [`databricks.yml`](databricks.yml), replacing the `lookup:` block:
+   ```yaml
+   warehouse_id:
+     description: SQL warehouse ID for the audit-log lookup.
+     default: "<your-warehouse-id>"
+   ```
 
 ---
 
@@ -64,7 +74,9 @@ Open [`config/apps.yml`](config/apps.yml) and pick **one** of these two setups.
 Use app **names** from `databricks apps list -p my-workspace` (the `Name`
 column, not the URL).
 
-**A. Only the apps you list.** Every other app is left alone.
+**A. Just your team's apps (the shipped default, no admin needed).** Only the
+apps you list are started and stopped; every other app is left alone. You need
+`CAN_MANAGE` on each listed app (app owners have it).
 
 ```yaml
 settings:
@@ -78,8 +90,9 @@ apps:
     days:  [mon, tue, wed, thu, fri]   # weekdays (the default)
 ```
 
-**B. Every app in the workspace, except the ones you protect.** This is the
-shipped default.
+**B. Every app in the workspace, except the ones you protect.** Needs a
+workspace admin to own the job (see [RUNBOOK.md](RUNBOOK.md)), because it must
+be able to stop any app.
 
 ```yaml
 settings:
@@ -144,8 +157,8 @@ app stays on through midnight:
 ```
 
 **With bulk mode off, apps you don't list are never touched.** App Automator
-only starts or stops apps that appear in this file. (Bulk mode, which the
-shipped config turns on, manages every app; see below.)
+only starts or stops apps that appear in this file. (Bulk mode, off by
+default, manages every app; see below.)
 
 After editing the config, **redeploy** to push the change:
 ```bash
@@ -211,10 +224,10 @@ stop. The job's identity needs write access to that folder (the deployer and
 workspace admins have it). Apps with no ledger entry yet, such as on the first
 run after upgrading, use the audit log alone.
 
-The shipped `config/apps.yml` turns bulk mode **on** (shut down after hours
-unless exempt). If the key is missing it defaults to `false`, and App
-Automator only touches the apps you list. Deploy with `--var dry_run=true`
-first to see which apps the first run would stop.
+Bulk mode is **off** in the shipped `config/apps.yml` (and if the key is
+missing). Turning it on shuts down every app after hours unless it's
+protected, so deploy with `--var dry_run=true` first to see which apps the
+first run would stop.
 
 ---
 

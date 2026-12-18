@@ -26,16 +26,18 @@
 #  Overnight windows work: if `stop` is earlier than `start` (e.g. start 22:00,
 #  stop 06:00) the app is treated as running through midnight.
 #
-#  With manage_all_apps: false, anything not listed here is never touched.
-#  With it true (as shipped), every app follows default_schedule unless it
-#  is listed below or in `protect`.
+#  With manage_all_apps: false (as shipped), only the apps listed under `apps:`
+#  are touched. With it true, every app in the workspace follows
+#  default_schedule unless it is listed below or in `protect` (needs a
+#  workspace admin; see RUNBOOK.md).
 # -----------------------------------------------------------------------------
 
 settings:
   # Timezone used for any app that doesn't specify its own.
   default_timezone: "America/Los_Angeles"
 
-  # ---- Bulk mode: manage EVERY app in the workspace -------------------------
+  # ---- Bulk mode: manage EVERY app in the workspace (off by default) --------
+  # Needs CAN_MANAGE on every app, so a workspace admin should own the job.
   # When true, each run pulls the live app inventory (apps.list) and applies
   # `default_schedule` to every app you didn't list under `apps:` below.
   #
@@ -46,7 +48,7 @@ settings:
   #
   # So one config can bulk-cycle the whole workspace, keep a few special apps
   # on a custom schedule, and leave a few untouched -- all at once.
-  manage_all_apps: true
+  manage_all_apps: false
 
   # Window applied to every unlisted app when manage_all_apps is true.
   # Zillow default business hours: 6:00 AM - 6:00 PM Pacific, weekdays.
@@ -59,11 +61,11 @@ settings:
   # Apps that must never be started or stopped, even in bulk mode.
   protect: []   # e.g. [prod-dashboard, oncall-runbook]
 
+# 👇 List your team's apps here (names from `databricks apps list`).
+# In bulk mode, entries here override default_schedule for that app.
 apps:
-  # OVERRIDES: an app listed here runs on its own window instead of
-  # default_schedule. Example:
-  #   - name: my-overnight-app
-  #     start: "22:00"
-  #     stop: "06:00"
-  #     days: [mon, tue, wed, thu, fri]
+  # - name: my-team-dashboard
+  #   start: "06:00"
+  #   stop: "18:00"
+  #   days: [mon, tue, wed, thu, fri]
   []
