@@ -11,10 +11,12 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from databricks.sdk.errors import NotFound  # noqa: E402
 from databricks.sdk.service.sql import StatementState  # noqa: E402
 import reconcile  # noqa: E402
 from reconcile import (  # noqa: E402
-    AppSchedule, Policy, _current_state, _stopped_by_us, decide, load_config, plan_managed,
+    AppSchedule, Policy, _audit_latest, _current_state, decide, load_config, may_restart,
+    plan_managed,
 )
 
 ET = ZoneInfo("America/New_York")
@@ -142,21 +144,46 @@ def run_decide():
         return SimpleNamespace(get_workspace_id=lambda: 123, statement_execution=SimpleNamespace(
             execute_statement=run, get_statement=lambda sid: resp()))
 
-    rows = [["a", "stopApp", ours],     # we stopped it last -> restart
-            ["b", "stopApp", cli],      # a person stopped it -> leave off
-            ["c", "startApp", ours]]    # last event was a start -> nothing to restart
-    check(_stopped_by_us(fake(rows), "wh") == {"a"}, "only apps whose last event is our stop")
+    T = "2026-12-17T22:00:00Z"
+    rows = [["a", "stopApp", ours, T],     # we stopped it last -> restart
+            ["b", "stopApp", cli, T],      # a person stopped it -> leave off
+            ["c", "startApp", ours, T]]    # last event was a start -> nothing to restart
+
+    def restartable(latest):  # audit-only rule (no ledger entries)
+        return {a for a in latest if may_restart(a, {}, latest)}
+
+    check(restartable(_audit_latest(fake(rows), "wh")) == {"a"}, "only apps whose last event is our stop")
     reconcile.POLL_S = 0
-    check(_stopped_by_us(fake(rows, pending=2), "wh") == {"a"}, "PENDING then done -> waits for result")
+    check(restartable(_audit_latest(fake(rows, pending=2), "wh")) == {"a"},
+          "PENDING then done -> waits for result")
     reconcile.LOOKUP_TIMEOUT_S = 0
-    check(_stopped_by_us(fake(rows, pending=99), "wh") is None, "still PENDING at deadline -> None")
+    check(_audit_latest(fake(rows, pending=99), "wh") is None, "still PENDING at deadline -> None")
     reconcile.LOOKUP_TIMEOUT_S, reconcile.POLL_S = 300, 5
-    check(_stopped_by_us(fake(None), "wh") == set(), "no rows -> restart nothing")
-    # Failed lookups return None (not an empty set) so reconcile can fail the run.
-    check(_stopped_by_us(fake(boom=True), "wh") is None, "lookup error -> None")
-    check(_stopped_by_us(fake(state=StatementState.FAILED), "wh") is None, "failed query -> None")
-    check(_stopped_by_us(fake(rows), None) is None, "no warehouse -> None")
+    check(_audit_latest(fake(None), "wh") == {}, "no rows -> restart nothing")
+    # Failed lookups return None (not an empty dict) so reconcile can fail the run.
+    check(_audit_latest(fake(boom=True), "wh") is None, "lookup error -> None")
+    check(_audit_latest(fake(state=StatementState.FAILED), "wh") is None, "failed query -> None")
+    check(_audit_latest(fake(rows), None) is None, "no warehouse -> None")
     print("decide/audit tests passed.")
+
+
+def run_ledger():
+    """may_restart: the ledger (our own record) wins over a lagging audit log."""
+    stop, start = {"action": "stop", "at": "2026-12-17T18:00:00+00:00"}, \
+        {"action": "start", "at": "2026-12-18T08:30:00+00:00"}
+    our_stop = ("stopApp", True, "2026-12-17T18:00:00Z")
+    check(may_restart("a", {"a": stop}, {"a": our_stop}), "we stopped it, nobody since -> restart")
+    check(may_restart("a", {"a": stop}, {}), "we stopped it, audit not caught up -> restart")
+    # The lag bug: we started it at 08:30, a person stopped it at 08:40, the
+    # audit log still shows only our 18:00 stop. The ledger says "start" -> hold.
+    check(not may_restart("a", {"a": start}, {"a": our_stop}), "we started it last -> hold (lag-proof)")
+    check(not may_restart("a", {"a": stop}, {"a": ("stopApp", False, "2026-12-17T20:10:00Z")}),
+          "person acted after our stop -> hold")
+    check(may_restart("a", {"a": stop}, {"a": ("startApp", False, "2026-12-17T17:00:00Z")}),
+          "person acted before our stop -> restart")
+    check(not may_restart("a", {}, {"a": ("stopApp", False, "2026-12-17T20:10:00Z")}),
+          "no ledger entry, person stopped -> hold")
+    print("ledger tests passed.")
 
 
 # ponytail: the app's window is 00:00-23:59 on real "now", so a run at exactly 23:59 UTC flakes.
@@ -179,7 +206,7 @@ def run_reconcile():
     cfg = write_cfg()
     protected_cfg = write_cfg("settings:\n  protect: [a]\n")  # bulk mode off
 
-    def fake_client(rows, boom=None):
+    def fake_client(rows, boom=None, files=None):
         """boom: None, "query" (execute raises) or "wsid" (get_workspace_id raises)."""
         started, stopped = [], []
         states = {"a": "STOPPED", "b": "ACTIVE"}
@@ -195,7 +222,18 @@ def run_reconcile():
                 raise RuntimeError("transient")
             return 123
 
+        files = dict(files or {})
+
+        def download(path):
+            if path not in files:
+                raise NotFound("no ledger yet")
+            return SimpleNamespace(read=lambda: files[path])
+
+        def upload(path, content, format, overwrite):
+            files[path] = content
+
         w = SimpleNamespace(
+            workspace=SimpleNamespace(download=download, upload=upload),
             api_client=SimpleNamespace(
                 do=lambda m, p: {"compute_status": {"state": states[p.rsplit("/", 1)[1]]}}),
             get_workspace_id=workspace_id,
@@ -203,14 +241,16 @@ def run_reconcile():
             apps=SimpleNamespace(start=lambda name: started.append(name),
                                  stop=lambda name: stopped.append(name)),
         )
+        w.files = files
         return w, started, stopped
 
     real = reconcile.WorkspaceClient
     try:
         ours = "app-automator/1.0 databricks-sdk-py/0.81.0"
+        T = "2026-12-17T22:00:00Z"
         cases = [
-            ([["a", "stopApp", ours]], None, 0, ["a"], "listed app we stopped -> START"),
-            ([["a", "stopApp", "cli/1.14.1"]], None, 0, [], "listed app a person stopped -> left off"),
+            ([["a", "stopApp", ours, T]], None, 0, ["a"], "listed app we stopped -> START"),
+            ([["a", "stopApp", "cli/1.14.1", T]], None, 0, [], "listed app a person stopped -> left off"),
             (None, "query", 1, [], "audit query fails -> left off, run fails, b still stopped"),
             (None, "wsid", 1, [], "workspace id fails -> left off, run fails, b still stopped"),
         ]
@@ -220,7 +260,21 @@ def run_reconcile():
             code = reconcile.reconcile(cfg, dry_run=False, warehouse_id="wh")
             check(code == want_code and started == want_started and stopped == ["b"], msg)
 
-        w, started, stopped = fake_client([["a", "stopApp", ours]])
+        # Ledger: actions get recorded, and a recorded "start" beats a stale audit stop.
+        import json
+        w, started, stopped = fake_client([["a", "stopApp", ours, T]])
+        reconcile.WorkspaceClient = lambda **kw: w
+        code = reconcile.reconcile(cfg, dry_run=False, warehouse_id="wh", ledger_path="L")
+        saved = json.loads(w.files["L"])
+        check(code == 0 and started == ["a"] and saved["a"]["action"] == "start"
+              and saved["b"]["action"] == "stop", "actions recorded in the ledger")
+        lag = {"L": json.dumps({"a": {"action": "start", "at": "2026-12-18T08:30:00+00:00"}}).encode()}
+        w, started, stopped = fake_client([["a", "stopApp", ours, T]], files=lag)
+        reconcile.WorkspaceClient = lambda **kw: w
+        code = reconcile.reconcile(cfg, dry_run=False, warehouse_id="wh", ledger_path="L")
+        check(code == 0 and started == [], "ledger says we started it, audit lags -> left off")
+
+        w, started, stopped = fake_client([["a", "stopApp", ours, T]])
         reconcile.WorkspaceClient = lambda **kw: w
         code = reconcile.reconcile(protected_cfg, dry_run=False, warehouse_id="wh")
         check(code == 0 and started == [] and stopped == ["b"],
@@ -235,6 +289,7 @@ def run_reconcile():
 if __name__ == "__main__":
     run_reconcile()
     run_decide()
+    run_ledger()
     run_state()
     run_plan()
     run()
