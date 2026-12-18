@@ -4,8 +4,10 @@
 #
 #  Each entry under `apps:` describes ONE Databricks App and when it should be
 #  running. The reconcile job wakes up periodically and makes reality match
-#  this file: if an app should be running now but is stopped, it starts it;
-#  if it should be stopped but is running, it stops it.
+#  this file: if an app should be stopped but is running, it stops it; if it
+#  should be running but is stopped, it starts it -- but only if this job was
+#  the one that stopped it. Apps someone stopped by hand stay stopped until a
+#  person starts them again.
 #
 #  Fields per app:
 #    name      (required) The app's name, exactly as shown in

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from databricks.sdk.service.sql import StatementState  # noqa: E402
+import reconcile  # noqa: E402
 from reconcile import (  # noqa: E402
     AppSchedule, Policy, _current_state, _stopped_by_us, decide, load_config, plan_managed,
 )
@@ -116,36 +117,123 @@ def run_state():
 
 
 def run_decide():
-    # (want_on, is_on, explicit, we_stopped) -> action
-    check(decide(True, False, False, True) == "START", "bulk app we stopped -> restart")
-    check(decide(True, False, False, False) == "HOLD", "bulk app stopped by someone else -> leave off")
-    check(decide(True, False, True, False) == "START", "listed app always follows its window")
-    check(decide(False, True, False, False) == "STOP", "running outside window -> stop")
-    check(decide(True, True, False, False) is None, "already right -> nothing")
+    # (want_on, is_on, we_stopped) -> action. Same rule for listed and bulk apps.
+    check(decide(True, False, True) == "START", "app we stopped -> restart")
+    check(decide(True, False, False) == "HOLD", "app stopped by someone else -> leave off")
+    check(decide(False, True, False) == "STOP", "running outside window -> stop")
+    check(decide(True, True, False) is None, "already right -> nothing")
 
     ours, cli = "app-automator/1.0 databricks-sdk-py/0.81.0", "cli/1.14.1 databricks-sdk-go"
 
-    def fake(rows=None, state=StatementState.SUCCEEDED, boom=False):
+    def fake(rows=None, state=StatementState.SUCCEEDED, boom=False, pending=0):
+        """pending: number of PENDING responses before the final `state`."""
+        left = [pending]
+
+        def resp():
+            st = StatementState.PENDING if left[0] > 0 else state
+            left[0] -= 1
+            return SimpleNamespace(status=SimpleNamespace(state=st), statement_id="s1",
+                                   result=SimpleNamespace(data_array=rows))
+
         def run(sql, warehouse_id, wait_timeout):
             if boom:
                 raise RuntimeError("no SELECT on system.access.audit")
-            return SimpleNamespace(status=SimpleNamespace(state=state),
-                                   result=SimpleNamespace(data_array=rows))
-        return SimpleNamespace(get_workspace_id=lambda: 123,
-                               statement_execution=SimpleNamespace(execute_statement=run))
+            return resp()
+        return SimpleNamespace(get_workspace_id=lambda: 123, statement_execution=SimpleNamespace(
+            execute_statement=run, get_statement=lambda sid: resp()))
 
     rows = [["a", "stopApp", ours],     # we stopped it last -> restart
             ["b", "stopApp", cli],      # a person stopped it -> leave off
             ["c", "startApp", ours]]    # last event was a start -> nothing to restart
     check(_stopped_by_us(fake(rows), "wh") == {"a"}, "only apps whose last event is our stop")
-    check(_stopped_by_us(fake(boom=True), "wh") == set(), "lookup error -> restart nothing")
-    check(_stopped_by_us(fake(state=StatementState.FAILED), "wh") == set(), "failed query -> restart nothing")
+    reconcile.POLL_S = 0
+    check(_stopped_by_us(fake(rows, pending=2), "wh") == {"a"}, "PENDING then done -> waits for result")
+    reconcile.LOOKUP_TIMEOUT_S = 0
+    check(_stopped_by_us(fake(rows, pending=99), "wh") is None, "still PENDING at deadline -> None")
+    reconcile.LOOKUP_TIMEOUT_S, reconcile.POLL_S = 300, 5
     check(_stopped_by_us(fake(None), "wh") == set(), "no rows -> restart nothing")
-    check(_stopped_by_us(fake(rows), None) == set(), "no warehouse -> restart nothing")
+    # Failed lookups return None (not an empty set) so reconcile can fail the run.
+    check(_stopped_by_us(fake(boom=True), "wh") is None, "lookup error -> None")
+    check(_stopped_by_us(fake(state=StatementState.FAILED), "wh") is None, "failed query -> None")
+    check(_stopped_by_us(fake(rows), None) is None, "no warehouse -> None")
     print("decide/audit tests passed.")
 
 
+# ponytail: the app's window is 00:00-23:59 on real "now", so a run at exactly 23:59 UTC flakes.
+def run_reconcile():
+    """End to end with a fake workspace.
+
+    App `a` is off but due on; app `b` is running outside its window (its
+    00:00-00:00 window is never on), so every run should stop `b`.
+    """
+    import tempfile
+
+    def write_cfg(settings=""):
+        f = tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False)
+        f.write(settings + 'apps:\n  - {name: a, start: "00:00", stop: "23:59", '
+                'days: [mon, tue, wed, thu, fri, sat, sun]}\n'
+                '  - {name: b, start: "00:00", stop: "00:00"}\n')
+        f.close()
+        return f.name
+
+    cfg = write_cfg()
+    protected_cfg = write_cfg("settings:\n  protect: [a]\n")  # bulk mode off
+
+    def fake_client(rows, boom=None):
+        """boom: None, "query" (execute raises) or "wsid" (get_workspace_id raises)."""
+        started, stopped = [], []
+        states = {"a": "STOPPED", "b": "ACTIVE"}
+
+        def execute(sql, warehouse_id, wait_timeout):
+            if boom == "query":
+                raise RuntimeError("no SELECT on system.access.audit")
+            return SimpleNamespace(status=SimpleNamespace(state=StatementState.SUCCEEDED),
+                                   result=SimpleNamespace(data_array=rows))
+
+        def workspace_id():
+            if boom == "wsid":
+                raise RuntimeError("transient")
+            return 123
+
+        w = SimpleNamespace(
+            api_client=SimpleNamespace(
+                do=lambda m, p: {"compute_status": {"state": states[p.rsplit("/", 1)[1]]}}),
+            get_workspace_id=workspace_id,
+            statement_execution=SimpleNamespace(execute_statement=execute),
+            apps=SimpleNamespace(start=lambda name: started.append(name),
+                                 stop=lambda name: stopped.append(name)),
+        )
+        return w, started, stopped
+
+    real = reconcile.WorkspaceClient
+    try:
+        ours = "app-automator/1.0 databricks-sdk-py/0.81.0"
+        cases = [
+            ([["a", "stopApp", ours]], None, 0, ["a"], "listed app we stopped -> START"),
+            ([["a", "stopApp", "cli/1.14.1"]], None, 0, [], "listed app a person stopped -> left off"),
+            (None, "query", 1, [], "audit query fails -> left off, run fails, b still stopped"),
+            (None, "wsid", 1, [], "workspace id fails -> left off, run fails, b still stopped"),
+        ]
+        for rows, boom, want_code, want_started, msg in cases:
+            w, started, stopped = fake_client(rows, boom)
+            reconcile.WorkspaceClient = lambda **kw: w
+            code = reconcile.reconcile(cfg, dry_run=False, warehouse_id="wh")
+            check(code == want_code and started == want_started and stopped == ["b"], msg)
+
+        w, started, stopped = fake_client([["a", "stopApp", ours]])
+        reconcile.WorkspaceClient = lambda **kw: w
+        code = reconcile.reconcile(protected_cfg, dry_run=False, warehouse_id="wh")
+        check(code == 0 and started == [] and stopped == ["b"],
+              "listed + protected, bulk off -> untouched")
+    finally:
+        reconcile.WorkspaceClient = real
+        os.unlink(cfg)
+        os.unlink(protected_cfg)
+    print("reconcile tests passed.")
+
+
 if __name__ == "__main__":
+    run_reconcile()
     run_decide()
     run_state()
     run_plan()

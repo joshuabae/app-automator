@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time as _time
 from dataclasses import dataclass
 from datetime import datetime, time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -28,6 +29,10 @@ from databricks.sdk.service.sql import StatementState
 # Every API call is tagged with this in the user agent, so the audit log can
 # tell the scheduler's stops apart from a person's.
 PRODUCT = "app-automator"
+
+# Audit lookup: how long to wait for the query, and how often to check.
+LOOKUP_TIMEOUT_S = 300
+POLL_S = 5
 
 # States that mean "compute is up or on its way up" -> treat app as ON.
 _RUNNING_STATES = {"ACTIVE", "STARTING", "UPDATING"}
@@ -54,8 +59,6 @@ class AppSchedule:
     tz: ZoneInfo
     days: list[int]
     enabled: bool = True
-    # Listed in `apps:` (explicit opt-in) vs. picked up by bulk mode.
-    explicit: bool = True
 
     def should_be_on(self, now: datetime) -> bool:
         """Return True if this app should be running at `now` (tz-aware)."""
@@ -210,50 +213,59 @@ def plan_managed(
             out.append(by_name[name])
         elif policy.default is not None:
             d = policy.default
-            out.append(AppSchedule(name, d.on_time, d.off_time, d.tz, list(d.days), explicit=False))
+            out.append(AppSchedule(name, d.on_time, d.off_time, d.tz, list(d.days)))
     return out
 
 
-def decide(want_on: bool, is_on: bool, explicit: bool, we_stopped: bool) -> str | None:
+def decide(want_on: bool, is_on: bool, we_stopped: bool) -> str | None:
     """Return "START", "STOP", "HOLD" (stopped by someone else; leave it), or None.
 
-    Explicitly listed apps always follow their window. Bulk-managed apps are
-    only restarted if this job stopped them, so apps people stopped on purpose
-    stay stopped.
+    Apps are only restarted if this job stopped them, so apps people stopped on
+    purpose stay stopped until a person starts them again.
     """
     if want_on == is_on:
         return None
     if not want_on:
         return "STOP"
-    return "START" if explicit or we_stopped else "HOLD"
+    return "START" if we_stopped else "HOLD"
 
 
-def _stopped_by_us(w: WorkspaceClient, warehouse_id: str | None) -> set[str]:
+def _stopped_by_us(w: WorkspaceClient, warehouse_id: str | None) -> set[str] | None:
     """Apps whose most recent start/stop in the audit log is a stop by this job.
 
-    Anything we can't prove we stopped comes back absent, so a failed lookup
-    means "restart nothing" rather than "restart everything".
+    Returns None if the lookup failed. Callers treat that as "restart nothing"
+    rather than "restart everything", and fail the run so someone notices.
     """
     if not warehouse_id:
-        return set()
-    sql = f"""
-        SELECT request_params.name,
-               max_by(action_name, event_time),
-               max_by(user_agent, event_time)
-        FROM system.access.audit
-        WHERE service_name = 'apps' AND action_name IN ('startApp', 'stopApp')
-          AND response.status_code = 200
-          AND workspace_id = {int(w.get_workspace_id())}
-          AND event_date >= current_date() - INTERVAL 14 DAYS
-        GROUP BY 1"""
+        print("  ! no --warehouse given; audit lookup skipped, no restarts this run")
+        return None
     try:
+        # 30 days covers a job paused for a few weeks. Longer windows scan
+        # more of the (account-wide) audit table: ~18s at 30d vs ~67s at 365d.
+        sql = f"""
+            SELECT request_params.name,
+                   max_by(action_name, event_time),
+                   max_by(user_agent, event_time)
+            FROM system.access.audit
+            WHERE service_name = 'apps' AND action_name IN ('startApp', 'stopApp')
+              AND response.status_code = 200
+              AND workspace_id = {int(w.get_workspace_id())}
+              AND event_date >= current_date() - INTERVAL 30 DAYS
+            GROUP BY 1"""
         resp = w.statement_execution.execute_statement(sql, warehouse_id, wait_timeout="50s")
+        # A cold warehouse or slow scan comes back PENDING/RUNNING after 50s;
+        # keep polling (bounded) instead of treating that as a failure.
+        deadline = _time.monotonic() + LOOKUP_TIMEOUT_S
+        while (resp.status.state in (StatementState.PENDING, StatementState.RUNNING)
+               and _time.monotonic() < deadline):
+            _time.sleep(POLL_S)
+            resp = w.statement_execution.get_statement(resp.statement_id)
     except Exception as exc:  # noqa: BLE001 - fail safe, keep stopping apps
-        print(f"  ! audit lookup failed ({exc}); no bulk restarts this run")
-        return set()
+        print(f"  ! audit lookup failed ({exc}); no restarts this run")
+        return None
     if resp.status.state != StatementState.SUCCEEDED:
-        print(f"  ! audit lookup {resp.status.state.value}; no bulk restarts this run")
-        return set()
+        print(f"  ! audit lookup {resp.status.state.value}; no restarts this run")
+        return None
     return {
         app for app, action, agent in (resp.result.data_array or [])
         if action == "stopApp" and (agent or "").startswith(PRODUCT + "/")
@@ -275,8 +287,9 @@ def reconcile(
 ) -> int:
     """Bring every managed app in line with its schedule. Returns exit code."""
     raw = _load_yaml(config_path)
-    schedules = _schedules_from(raw)
     policy = _policy_from(raw)
+    # `protect` wins in both modes, even over an app's own `apps:` entry.
+    schedules = [s for s in _schedules_from(raw) if s.name not in policy.protect]
     # In the job, auth comes from the job's identity; locally, from the profile.
     w = WorkspaceClient(profile=profile, product=PRODUCT, product_version="1.0")
 
@@ -288,7 +301,9 @@ def reconcile(
         print(f"manage_all_apps: {len(live)} live app(s); managing "
               f"{len(schedules)} after {len(policy.protect)} protected + overrides")
 
-    stopped: set[str] | None = None  # audit lookup, only run if a bulk app needs it
+    # Audit lookup, run at most once and only if some app wants to start.
+    looked_up = False
+    stopped: set[str] | None = None
 
     now = datetime.now(tz=ZoneInfo("UTC"))
     print(f"App Automator reconcile @ {now.isoformat()}  (dry_run={dry_run})")
@@ -321,14 +336,18 @@ def reconcile(
         want_word = "ON" if want_on else "OFF"
         local = now.astimezone(sched.tz).strftime("%a %H:%M %Z")
 
-        if want_on and not is_on and not sched.explicit and stopped is None:
-            stopped = _stopped_by_us(w, warehouse_id)
-        action = decide(want_on, is_on, sched.explicit, sched.name in (stopped or ()))
+        if want_on and not is_on and not looked_up:
+            stopped, looked_up = _stopped_by_us(w, warehouse_id), True
+        action = decide(want_on, is_on, sched.name in (stopped or ()))
         if action is None:
             print(f"  = {sched.name}: already {want_word} (state={state}, {local})")
             continue
         if action == "HOLD":
-            print(f"  = {sched.name}: left OFF (stopped outside the scheduler, {local})")
+            if stopped is None:
+                print(f"  ! {sched.name}: left OFF (audit lookup failed, can't tell who stopped it)")
+                errors += 1
+            else:
+                print(f"  = {sched.name}: left OFF (stopped outside the scheduler, {local})")
             continue
 
         print(f"  > {sched.name}: {action} (state={state} -> want {want_word}, {local})")
@@ -347,8 +366,9 @@ def reconcile(
     verb = "would change" if dry_run else "changed"
     print(f"\nDone. {verb} {changed} app(s), {warnings} warning(s), "
           f"{errors} error(s).")
-    # Only a genuine start/stop API failure fails the job. Missing apps are
-    # warnings so a stray config entry doesn't turn every run red.
+    # A start/stop API failure, or an app left off because the audit lookup
+    # failed, fails the job. Missing apps are warnings so a stray config entry
+    # doesn't turn every run red.
     return 1 if errors else 0
 
 
@@ -367,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--warehouse", default=None,
-        help="SQL warehouse ID for the audit-log lookup (bulk-mode restarts)",
+        help="SQL warehouse ID for the audit-log lookup (needed for restarts)",
     )
     args = parser.parse_args(argv)
     return reconcile(args.config, _str2bool(args.dry_run), args.profile, args.warehouse)
