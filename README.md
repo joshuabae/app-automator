@@ -39,57 +39,85 @@ simple YAML file, deploy once, and forget about it.
 
 ## Prerequisites
 
-1. **Databricks CLI** v0.230+ installed and configured:
+1. **Databricks CLI** v0.230+ installed and logged in to your workspace:
    ```bash
    databricks --version
    databricks auth login --host https://<your-workspace>.cloud.databricks.com -p my-workspace
    ```
-2. **Serverless compute enabled** in your workspace (it is by default in most
-   workspaces).
-3. Permission to **start/stop the apps** you want to manage (you need `CAN_MANAGE`
-   on them). By default the job runs as *you* (the deployer). Handing it to a
-   workspace admin? See [RUNBOOK.md](RUNBOOK.md).
+2. **Serverless compute** enabled in the workspace (the default in most workspaces).
+3. **`CAN_MANAGE` on every app the job will start or stop.** The job runs as
+   whoever deploys it. To cover every app in the workspace, have a workspace
+   admin own it (see [RUNBOOK.md](RUNBOOK.md)).
+4. **A SQL warehouse** the job can use, plus `SELECT` on `system.access.audit`.
+   The job reads the audit log to tell its own stops apart from a person's.
+   By default it uses the warehouse named **Serverless Starter Warehouse**. If
+   your workspace doesn't have one, add `--var warehouse_id=<id>` to every
+   `bundle deploy` command below (find IDs with `databricks warehouses list -p my-workspace`).
 
 ---
 
-## Quick start (3 steps)
+## Quick start (about 10 minutes)
 
-### 1. Edit your schedule
+### 1. Choose which apps get shut down
 
-Open [`config/apps.yml`](config/apps.yml) and list your apps. Use the app
-**name** from `databricks apps list` (the `Name` column, **not** the URL):
+Open [`config/apps.yml`](config/apps.yml) and pick **one** of these two setups.
+Use app **names** from `databricks apps list -p my-workspace` (the `Name`
+column, not the URL).
+
+**A. Only the apps you list.** Every other app is left alone.
 
 ```yaml
 settings:
-  default_timezone: "America/New_York"
+  default_timezone: "America/Los_Angeles"
+  manage_all_apps: false
 
 apps:
   - name: my-dashboard-app      # exact name from `databricks apps list`
-    start: "08:00"              # turn ON at 8:00 AM
-    stop:  "19:00"              # turn OFF at 7:00 PM
-    days:  [mon, tue, wed, thu, fri]   # weekdays only (this is the default)
+    start: "06:00"              # turn ON at 6:00 AM
+    stop:  "18:00"              # turn OFF at 6:00 PM
+    days:  [mon, tue, wed, thu, fri]   # weekdays (the default)
 ```
 
-Find your app names with:
+**B. Every app in the workspace, except the ones you protect.** This is the
+shipped default.
+
+```yaml
+settings:
+  default_timezone: "America/Los_Angeles"
+  manage_all_apps: true
+  default_schedule:              # applied to every app
+    start: "06:00"
+    stop:  "18:00"
+    days:  [mon, tue, wed, thu, fri]
+  protect: [prod-dashboard]      # never started or stopped
+
+apps: []                         # optional per-app windows (see below)
+```
+
+### 2. Deploy as a dry run and check what it would do
+
 ```bash
-databricks apps list -p my-workspace
+databricks bundle deploy -t dev -p my-workspace --var="dry_run=true"
+databricks bundle run app_automator -t dev -p my-workspace
 ```
 
-### 2. Deploy the bundle
+The run output lists every managed app with what the job *would* do:
+`> app: STOP`, `> app: START`, `= app: already ON/OFF`, or
+`= app: left OFF (stopped outside the scheduler)`. Nothing is started or stopped
+in a dry run. If an app that must stay up shows `STOP`, add it to `protect:` and
+redeploy.
+
+### 3. Go live
 
 ```bash
 databricks bundle deploy -t dev -p my-workspace
 ```
 
-That's it — the job is now live and will reconcile your apps every 15 minutes.
+The job now runs every 15 minutes. After hours it stops running apps. When the
+window opens it restarts only the apps it stopped itself, so an app someone
+shut down on purpose stays off until a person starts it again.
 
-### 3. (Optional) Run it once, right now
-
-Don't want to wait for the next scheduled run? Trigger it manually:
-
-```bash
-databricks bundle run app_automator -t dev -p my-workspace
-```
+**After any edit to `config/apps.yml`, redeploy (step 3) for it to take effect.**
 
 ---
 
