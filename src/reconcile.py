@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time as _time
 from dataclasses import dataclass
 from datetime import datetime, time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -28,6 +29,10 @@ from databricks.sdk.service.sql import StatementState
 # Every API call is tagged with this in the user agent, so the audit log can
 # tell the scheduler's stops apart from a person's.
 PRODUCT = "app-automator"
+
+# Audit lookup: how long to wait for the query, and how often to check.
+LOOKUP_TIMEOUT_S = 300
+POLL_S = 5
 
 # States that mean "compute is up or on its way up" -> treat app as ON.
 _RUNNING_STATES = {"ACTIVE", "STARTING", "UPDATING"}
@@ -235,8 +240,8 @@ def _stopped_by_us(w: WorkspaceClient, warehouse_id: str | None) -> set[str] | N
         print("  ! no --warehouse given; audit lookup skipped, no restarts this run")
         return None
     try:
-        # 365 days = the audit table's retention, so a long-paused job still
-        # recognizes its own stops when it resumes.
+        # 30 days covers a job paused for a few weeks. Longer windows scan
+        # more of the (account-wide) audit table: ~18s at 30d vs ~67s at 365d.
         sql = f"""
             SELECT request_params.name,
                    max_by(action_name, event_time),
@@ -245,9 +250,16 @@ def _stopped_by_us(w: WorkspaceClient, warehouse_id: str | None) -> set[str] | N
             WHERE service_name = 'apps' AND action_name IN ('startApp', 'stopApp')
               AND response.status_code = 200
               AND workspace_id = {int(w.get_workspace_id())}
-              AND event_date >= current_date() - INTERVAL 365 DAYS
+              AND event_date >= current_date() - INTERVAL 30 DAYS
             GROUP BY 1"""
         resp = w.statement_execution.execute_statement(sql, warehouse_id, wait_timeout="50s")
+        # A cold warehouse or slow scan comes back PENDING/RUNNING after 50s;
+        # keep polling (bounded) instead of treating that as a failure.
+        deadline = _time.monotonic() + LOOKUP_TIMEOUT_S
+        while (resp.status.state in (StatementState.PENDING, StatementState.RUNNING)
+               and _time.monotonic() < deadline):
+            _time.sleep(POLL_S)
+            resp = w.statement_execution.get_statement(resp.statement_id)
     except Exception as exc:  # noqa: BLE001 - fail safe, keep stopping apps
         print(f"  ! audit lookup failed ({exc}); no restarts this run")
         return None

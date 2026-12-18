@@ -125,19 +125,32 @@ def run_decide():
 
     ours, cli = "app-automator/1.0 databricks-sdk-py/0.81.0", "cli/1.14.1 databricks-sdk-go"
 
-    def fake(rows=None, state=StatementState.SUCCEEDED, boom=False):
+    def fake(rows=None, state=StatementState.SUCCEEDED, boom=False, pending=0):
+        """pending: number of PENDING responses before the final `state`."""
+        left = [pending]
+
+        def resp():
+            st = StatementState.PENDING if left[0] > 0 else state
+            left[0] -= 1
+            return SimpleNamespace(status=SimpleNamespace(state=st), statement_id="s1",
+                                   result=SimpleNamespace(data_array=rows))
+
         def run(sql, warehouse_id, wait_timeout):
             if boom:
                 raise RuntimeError("no SELECT on system.access.audit")
-            return SimpleNamespace(status=SimpleNamespace(state=state),
-                                   result=SimpleNamespace(data_array=rows))
-        return SimpleNamespace(get_workspace_id=lambda: 123,
-                               statement_execution=SimpleNamespace(execute_statement=run))
+            return resp()
+        return SimpleNamespace(get_workspace_id=lambda: 123, statement_execution=SimpleNamespace(
+            execute_statement=run, get_statement=lambda sid: resp()))
 
     rows = [["a", "stopApp", ours],     # we stopped it last -> restart
             ["b", "stopApp", cli],      # a person stopped it -> leave off
             ["c", "startApp", ours]]    # last event was a start -> nothing to restart
     check(_stopped_by_us(fake(rows), "wh") == {"a"}, "only apps whose last event is our stop")
+    reconcile.POLL_S = 0
+    check(_stopped_by_us(fake(rows, pending=2), "wh") == {"a"}, "PENDING then done -> waits for result")
+    reconcile.LOOKUP_TIMEOUT_S = 0
+    check(_stopped_by_us(fake(rows, pending=99), "wh") is None, "still PENDING at deadline -> None")
+    reconcile.LOOKUP_TIMEOUT_S, reconcile.POLL_S = 300, 5
     check(_stopped_by_us(fake(None), "wh") == set(), "no rows -> restart nothing")
     # Failed lookups return None (not an empty set) so reconcile can fail the run.
     check(_stopped_by_us(fake(boom=True), "wh") is None, "lookup error -> None")
