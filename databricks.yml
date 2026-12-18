@@ -28,7 +28,7 @@ variables:
   warehouse_id:
     description: SQL warehouse ID for the audit-log lookup.
     lookup:
-      warehouse: "Serverless Starter Warehouse"
+      warehouse: "shared-interactive"
 
 targets:
   # Default target. The workspace host comes from the CLI profile you pass

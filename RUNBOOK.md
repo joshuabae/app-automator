@@ -17,7 +17,7 @@ never touched (they scale to zero on their own).
 
 ## 1. Check access (5 min, once)
 
-Run on the SQL warehouse the job uses ("Serverless Starter Warehouse" by
+Run on the SQL warehouse the job uses (`shared-interactive` by
 default):
 
 ```sql

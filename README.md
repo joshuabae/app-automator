@@ -54,10 +54,10 @@ simple YAML file, deploy once, and forget about it.
    `SELECT 1 FROM system.access.audit LIMIT 1`. If it fails, ask a metastore
    admin for `SELECT` on `system.access.audit`.
 
-   The bundle looks for a warehouse named **Serverless Starter Warehouse**. If
-   your workspace doesn't have one, pick a warehouse ID from
-   `databricks warehouses list -p my-workspace` and set it once in
-   [`databricks.yml`](databricks.yml), replacing the `lookup:` block:
+   The job uses the **`shared-interactive`** warehouse, looked up by name, so
+   there's nothing to set if your workspace has it. To use a different one,
+   pick an ID from `databricks warehouses list -p my-workspace` and set it once
+   in [`databricks.yml`](databricks.yml), replacing the `lookup:` block:
    ```yaml
    warehouse_id:
      description: SQL warehouse ID for the audit-log lookup.
