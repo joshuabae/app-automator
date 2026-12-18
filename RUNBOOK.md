@@ -1,7 +1,12 @@
 # Admin Runbook: Zillow App Scheduler
 
-For the workspace admin who will own the scheduler job. Josh Bae deploys the
-bundle from his Git folder; you take over the job so it runs with admin rights.
+Only needed for **bulk mode** (`manage_all_apps: true`, every app in the
+workspace). For just your team's apps (the default), follow the README; no
+admin is involved.
+
+For the workspace admin who will own the scheduler job. Someone on the team
+deploys the bundle (the **deployer**); you take over the job so it runs with
+admin rights.
 
 **Why an admin:** the job stops and starts apps as its **Run as** identity.
 That identity needs manage rights on every app, and only a workspace admin has
@@ -31,11 +36,12 @@ and each morning run fails (you get the failure email).
 
 ## 2. Take over the job (2 min)
 
-Josh deploys first with `dry_run: "true"` in `databricks.yml` (logs only, no
-app changes). Then open the job **[Zillow] App Scheduler** in Jobs:
+The deployer deploys first as a dry run
+(`databricks bundle deploy -t dev -p <profile> --var="dry_run=true"`: logs
+only, no app changes). Then open the job **[Zillow] App Scheduler** in Jobs:
 
-1. **Permissions:** set the owner to yourself. Give Josh **Can Manage** so he
-   can redeploy and read logs.
+1. **Permissions:** set the owner to yourself. Give the deployer **Can Manage**
+   so they can redeploy and read logs.
 2. **Job details > Run as:** set it to yourself and save. The owner change
    does not change Run as.
 
@@ -50,15 +56,17 @@ Open the 6:00 PM run's output. Each line is one app:
 | `= app: left OFF (stopped outside the scheduler)` | Someone else stopped it; stays off |
 | `- app: skipped (App Space ...)` | Never touched |
 
-Send Josh any app that must stay up after hours. He adds it to `protect:` in
-`config/apps.yml` (or gives it its own window under `apps:`) and redeploys.
+Send the deployer any app that must stay up after hours. They add it to
+`protect:` in `config/apps.yml` (or give it its own window under `apps:`) and
+redeploy.
 
 ## 4. Go live
 
-Josh sets `dry_run: "false"` and redeploys. Then:
+The deployer redeploys without the dry-run flag
+(`databricks bundle deploy -t dev -p <profile>`). Then:
 
-1. **Check Run as** still shows you. If it switched back to Josh, set it again
-   and tell him (after each redeploy until it is confirmed stable).
+1. **Check Run as** still shows you. If it switched back to the deployer, set
+   it again and tell them (after each redeploy until it is confirmed stable).
 2. **After the 6:00 PM run:** the `STOP` apps are stopped.
 3. **After the 6:00 AM run:** those same apps are back on.
 
