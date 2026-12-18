@@ -68,6 +68,15 @@ simple YAML file, deploy once, and forget about it.
 
 ## Quick start (about 10 minutes)
 
+### 0. Clone the repo
+
+```bash
+git clone https://github.com/joshuabae/app-automator.git
+cd app-automator
+```
+
+Run every command below from this folder.
+
 ### 1. Choose which apps get shut down
 
 Open [`config/apps.yml`](config/apps.yml) and pick **one** of these two setups.
