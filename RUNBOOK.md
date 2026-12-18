@@ -62,8 +62,9 @@ Josh sets `dry_run: "false"` and redeploys. Then:
 2. **After the 6:00 PM run:** the `STOP` apps are stopped.
 3. **After the 6:00 AM run:** those same apps are back on.
 
-To see what the scheduler did (audit rows land about 10 minutes after each
-call):
+To see what the scheduler did right away, open `ledger.json` in the bundle
+folder (its last start/stop per app). The audit log has the full history, but
+rows can land an hour or more after each call:
 
 ```sql
 SELECT event_time, action_name, request_params.name AS app

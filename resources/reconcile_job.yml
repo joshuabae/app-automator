@@ -36,6 +36,9 @@ resources:
               - ${var.dry_run}
               - "--warehouse"
               - ${var.warehouse_id}
+              # The job's own record of its starts/stops (see may_restart).
+              - "--ledger"
+              - ${workspace.root_path}/ledger.json
           # Pull the SDK into the serverless environment.
           environment_key: default
 

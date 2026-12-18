@@ -175,6 +175,14 @@ needs `CAN_USE` on that warehouse and `SELECT` on the audit table (or a filtered
 view of it). If the lookup fails, nothing is restarted, stops still run, and
 the run fails so the failure email fires.
 
+The audit log can lag by an hour or more, so the job also keeps its own record
+of every start/stop it makes in `ledger.json` (in the bundle's workspace
+folder). If its last action on an app was a start and the app is now off,
+someone stopped it, so it stays off, even before the audit log shows that
+stop. The job's identity needs write access to that folder (the deployer and
+workspace admins have it). Apps with no ledger entry yet, such as on the first
+run after upgrading, use the audit log alone.
+
 The shipped `config/apps.yml` turns bulk mode **on** (shut down after hours
 unless exempt). If the key is missing it defaults to `false`, and App
 Automator only touches the apps you list. Deploy with `--var dry_run=true`

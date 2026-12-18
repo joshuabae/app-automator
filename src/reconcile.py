@@ -15,6 +15,7 @@ You can also run it locally to test:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time as _time
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ import yaml
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.errors import NotFound
 from databricks.sdk.service.sql import StatementState
+from databricks.sdk.service.workspace import ImportFormat
 
 # Every API call is tagged with this in the user agent, so the audit log can
 # tell the scheduler's stops apart from a person's.
@@ -230,8 +232,55 @@ def decide(want_on: bool, is_on: bool, we_stopped: bool) -> str | None:
     return "START" if we_stopped else "HOLD"
 
 
-def _stopped_by_us(w: WorkspaceClient, warehouse_id: str | None) -> set[str] | None:
-    """Apps whose most recent start/stop in the audit log is a stop by this job.
+def may_restart(app: str, ledger: dict, latest: dict) -> bool:
+    """True if this job stopped `app` and nobody has touched it since.
+
+    `ledger` is this job's own record of its last start/stop per app, written
+    the moment it acts. `latest` is the newest start/stop per app visible in
+    the audit log: {app: (action, by_us, event_time_iso)}. The audit log lags
+    (~80 min observed), so on its own it can't see a person stopping an app
+    shortly after this job started it; the ledger can.
+    """
+    mine = ledger.get(app)
+    ev = latest.get(app)
+    if mine is None:
+        # No ledger entry yet (first run after upgrade): audit-only rule.
+        return bool(ev and ev[1] and ev[0] == "stopApp")
+    if mine["action"] != "stop":
+        return False  # we started it last, so someone (or a crash) stopped it
+    # We stopped it last; hold if a person acted on it after that.
+    return not (ev and not ev[1] and _ts(ev[2]) > _ts(mine["at"]))
+
+
+def _ts(iso: str) -> datetime:
+    return datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+
+
+def _load_ledger(w: WorkspaceClient, path: str | None) -> dict | None:
+    """This job's own action log, {} if it doesn't exist yet, None if unreadable."""
+    if not path:
+        return {}
+    try:
+        return json.loads(w.workspace.download(path).read() or b"{}")
+    except NotFound:
+        return {}
+    except Exception as exc:  # noqa: BLE001 - treated like a failed lookup
+        print(f"  ! ledger read failed ({exc}); no restarts this run")
+        return None
+
+
+def _save_ledger(w: WorkspaceClient, path: str, ledger: dict) -> bool:
+    try:
+        w.workspace.upload(path, json.dumps(ledger, indent=1, sort_keys=True).encode(),
+                           format=ImportFormat.AUTO, overwrite=True)
+        return True
+    except Exception as exc:  # noqa: BLE001 - surfaced as a run failure
+        print(f"  ! ledger write failed ({exc})")
+        return False
+
+
+def _audit_latest(w: WorkspaceClient, warehouse_id: str | None) -> dict | None:
+    """Newest start/stop per app in the audit log: {app: (action, by_us, time)}.
 
     Returns None if the lookup failed. Callers treat that as "restart nothing"
     rather than "restart everything", and fail the run so someone notices.
@@ -245,7 +294,8 @@ def _stopped_by_us(w: WorkspaceClient, warehouse_id: str | None) -> set[str] | N
         sql = f"""
             SELECT request_params.name,
                    max_by(action_name, event_time),
-                   max_by(user_agent, event_time)
+                   max_by(user_agent, event_time),
+                   max(event_time)
             FROM system.access.audit
             WHERE service_name = 'apps' AND action_name IN ('startApp', 'stopApp')
               AND response.status_code = 200
@@ -267,8 +317,8 @@ def _stopped_by_us(w: WorkspaceClient, warehouse_id: str | None) -> set[str] | N
         print(f"  ! audit lookup {resp.status.state.value}; no restarts this run")
         return None
     return {
-        app for app, action, agent in (resp.result.data_array or [])
-        if action == "stopApp" and (agent or "").startswith(PRODUCT + "/")
+        app: (action, (agent or "").startswith(PRODUCT + "/"), at)
+        for app, action, agent, at in (resp.result.data_array or [])
     }
 
 
@@ -283,7 +333,8 @@ def _current_state(w: WorkspaceClient, app_name: str) -> tuple[str | None, bool]
 
 
 def reconcile(
-    config_path: str, dry_run: bool, profile: str | None = None, warehouse_id: str | None = None
+    config_path: str, dry_run: bool, profile: str | None = None,
+    warehouse_id: str | None = None, ledger_path: str | None = None,
 ) -> int:
     """Bring every managed app in line with its schedule. Returns exit code."""
     raw = _load_yaml(config_path)
@@ -301,9 +352,12 @@ def reconcile(
         print(f"manage_all_apps: {len(live)} live app(s); managing "
               f"{len(schedules)} after {len(policy.protect)} protected + overrides")
 
-    # Audit lookup, run at most once and only if some app wants to start.
+    # Audit lookup + ledger read, run at most once and only if some app wants
+    # to start. `latest`/`ledger` stay None if either failed.
     looked_up = False
-    stopped: set[str] | None = None
+    latest: dict | None = None
+    ledger = _load_ledger(w, ledger_path)
+    ledger_dirty = False
 
     now = datetime.now(tz=ZoneInfo("UTC"))
     print(f"App Automator reconcile @ {now.isoformat()}  (dry_run={dry_run})")
@@ -337,13 +391,15 @@ def reconcile(
         local = now.astimezone(sched.tz).strftime("%a %H:%M %Z")
 
         if want_on and not is_on and not looked_up:
-            stopped, looked_up = _stopped_by_us(w, warehouse_id), True
-        action = decide(want_on, is_on, sched.name in (stopped or ()))
+            latest, looked_up = _audit_latest(w, warehouse_id), True
+        lookup_ok = latest is not None and ledger is not None
+        action = decide(want_on, is_on,
+                        lookup_ok and may_restart(sched.name, ledger, latest))
         if action is None:
             print(f"  = {sched.name}: already {want_word} (state={state}, {local})")
             continue
         if action == "HOLD":
-            if stopped is None:
+            if not lookup_ok:
                 print(f"  ! {sched.name}: left OFF (audit lookup failed, can't tell who stopped it)")
                 errors += 1
             else:
@@ -362,6 +418,16 @@ def reconcile(
         except Exception as exc:  # noqa: BLE001 - keep going for other apps
             print(f"    ERROR {action} {sched.name}: {exc}")
             errors += 1
+            continue
+        if ledger is not None:
+            ledger[sched.name] = {"action": action.lower(),
+                                  "at": datetime.now(tz=ZoneInfo("UTC")).isoformat()}
+            ledger_dirty = True
+
+    if ledger_dirty and ledger_path and not _save_ledger(w, ledger_path, ledger):
+        # Without the record, a person's stop soon after one of these starts
+        # could be undone while the audit log catches up. Make it visible.
+        errors += 1
 
     verb = "would change" if dry_run else "changed"
     print(f"\nDone. {verb} {changed} app(s), {warnings} warning(s), "
@@ -389,8 +455,13 @@ def main(argv: list[str] | None = None) -> int:
         "--warehouse", default=None,
         help="SQL warehouse ID for the audit-log lookup (needed for restarts)",
     )
+    parser.add_argument(
+        "--ledger", default=None,
+        help="Workspace file where the job records its own starts/stops",
+    )
     args = parser.parse_args(argv)
-    return reconcile(args.config, _str2bool(args.dry_run), args.profile, args.warehouse)
+    return reconcile(args.config, _str2bool(args.dry_run), args.profile,
+                     args.warehouse, args.ledger)
 
 
 if __name__ == "__main__":
