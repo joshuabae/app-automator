@@ -48,11 +48,21 @@ simple YAML file, deploy once, and forget about it.
 3. **`CAN_MANAGE` on every app the job will start or stop.** The job runs as
    whoever deploys it. To cover every app in the workspace, have a workspace
    admin own it (see [RUNBOOK.md](RUNBOOK.md)).
-4. **A SQL warehouse** the job can use, plus `SELECT` on `system.access.audit`.
+4. **A SQL warehouse you can use, and read access to `system.access.audit`.**
    The job reads the audit log to tell its own stops apart from a person's.
-   By default it uses the warehouse named **Serverless Starter Warehouse**. If
-   your workspace doesn't have one, add `--var warehouse_id=<id>` to every
-   `bundle deploy` command below (find IDs with `databricks warehouses list -p my-workspace`).
+   Check both with one query in the SQL editor:
+   `SELECT 1 FROM system.access.audit LIMIT 1`. If it fails, ask a metastore
+   admin for `SELECT` on `system.access.audit`.
+
+   The bundle looks for a warehouse named **Serverless Starter Warehouse**. If
+   your workspace doesn't have one, pick a warehouse ID from
+   `databricks warehouses list -p my-workspace` and set it once in
+   [`databricks.yml`](databricks.yml), replacing the `lookup:` block:
+   ```yaml
+   warehouse_id:
+     description: SQL warehouse ID for the audit-log lookup.
+     default: "<your-warehouse-id>"
+   ```
 
 ---
 
